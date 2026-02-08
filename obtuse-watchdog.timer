@@ -1,0 +1,12 @@
+[Unit]
+Description=Run obtuse watchdog every minute
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=1s
+Persistent=false
+Unit=obtuse-watchdog.service
+
+[Install]
+WantedBy=timers.target

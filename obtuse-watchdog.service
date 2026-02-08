@@ -1,0 +1,22 @@
+[Unit]
+Description=PiKVM Watchdog – obtuse reachability
+Documentation=local
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/usb
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /mnt/usb/scripts/pikvm_obtuse_watchdog.py
+
+# Never let this impact system health
+Nice=10
+IOSchedulingClass=best-effort
+TimeoutStartSec=5
+SuccessExitStatus=0
+
+# Do NOT restart or retry
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

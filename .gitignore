@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+
+# Logs
+*.log
+
+# Local state / secrets
+*.env
+
+
+# Editor junk
+.vscode/
+.idea/
+.DS_Store
