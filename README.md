@@ -1,274 +1,265 @@
-# System Reachability Watchdog
+# system_reachability_watchdog
 
-Infrastructure‑grade watchdog for monitoring **host availability** from a PiKVM appliance.
+General-purpose **network reachability watchdog** for Linux systems (including appliance-style deployments like PiKVM).
 
-This project implements a **single‑run, fail‑safe reachability watchdog** that determines whether a target machine ("obtuse") is *UP* or *DOWN* using **only network‑level signals**. It is designed to run unattended on a **read‑only PiKVM OS** with all mutable state stored on external media.
+This project provides a **single-run** watchdog script that answers one question:
 
----
+> Is the target system reachable at the network level right now?
 
-## Design Goals
-
-* **Appliance‑safe**: never blocks boot, never restarts itself, never destabilizes PiKVM
-* **Deterministic**: one execution = one decision
-* **Fail‑closed**: ambiguity resolves to DOWN
-* **Edge‑triggered alerting**: no spam, no polling loops
-* **Zero coupling** to application‑level health or remote filesystem state
-* **Portable**: reproducible on any PiKVM‑like Linux system
-
-This watchdog answers one question only:
-
-> *Is the target machine reachable right now?*
+It is designed to be run by `systemd` as a **oneshot service** triggered by a **timer** (or cron), with optional state persistence for **edge-triggered** notifications.
 
 ---
 
-## What This Watchdog Is (and Is Not)
+## What it does
 
-### ✅ This watchdog **does**:
+* Runs once, exits (no loops, no sleeps)
+* Checks reachability using configurable signals:
 
-* Check **ICMP reachability** (1 probe)
-* Check **SSH TCP accept** (connect only, no authentication)
-* Decide **UP / DOWN** based solely on SSH accept
-* Persist state atomically
-* Send **edge‑triggered email alerts** on failure and recovery
-* Run safely every 30–60 seconds via `systemd.timer`
+  * ICMP ping (1 probe)
+  * TCP connect (default: SSH port 22)
+* Declares **UP/DOWN** based on a configurable **authoritative signal** (TCP or ping)
+* Optional state file enables:
 
-### ❌ This watchdog **does NOT**:
-
-* Inspect files on the target host
-* Authenticate over SSH
-* Execute remote commands
-* Monitor services or applications
-* Retry or loop internally
-* Restart itself on failure
-
-Application‑level health belongs in **separate watchdogs**.
+  * consecutive failure counting
+  * "DOWN threshold reached" notifications
+  * recovery notifications
+  * cooldown suppression
+* Optional logging to stdout and/or file
+* Optional email notifications (SMTP) using **stdlib only**
 
 ---
 
-## Repository Layout
+## What it intentionally does NOT do
+
+* No application/service-level health checks
+* No SSH authentication, no remote commands
+* No retries beyond configured timeouts
+* No long-running daemon process
+
+If you need application-level health checks, keep that as a separate layer.
+
+---
+
+## Requirements
+
+* Python 3.8+ (stdlib only)
+* `ping` available if you enable ping checks
+* `systemd` (recommended) or any scheduler that can call the script periodically
+
+Notes:
+
+* Some systems restrict ICMP ping to privileged users. If that’s a problem, set `check_mode=tcp`.
+
+---
+
+## Repository layout
 
 ```text
-pikvm-obtuse-watchdog/
+system_reachability_watchdog/
 ├── README.md
-├── pikvm_obtuse_watchdog.py      # Watchdog script (single-run)
-├── systemd/
-│   ├── obtuse-watchdog.service   # oneshot service
-│   └── obtuse-watchdog.timer     # scheduler
-└── examples/
-    └── obtuse_state.json         # example persisted state
+├── system_watchdog.py
+├── configs/
+│   ├── example.ini
+│   └── ... per-system configs ...
+└── systemd/
+    ├── system-watchdog@.service
+    └── system-watchdog@.timer
+```
+
+You can place configs anywhere; `configs/` is the recommended repo layout.
+
+---
+
+## Quick start
+
+### 1) Create a config
+
+Create a config file (INI format). Example:
+
+```ini
+[system]
+name = nathan-server
+target_host = 100.126.102.121
+target_port = 22
+prefer_ipv4 = true
+
+[checks]
+check_mode = tcp+ping
+authoritative_signal = tcp
+ping_timeout_sec = 1
+tcp_timeout_sec = 2
+overall_budget_sec = 8
+include_tcp_banner = false
+
+[state]
+use_state_file = true
+state_file = /mnt/usb/scripts/nathan_server_state.json
+no_state_policy = unchanged
+miss_threshold = 2
+cooldown_sec = 0
+
+[logging]
+enabled = true
+level = INFO
+log_to_stdout = true
+log_file = /mnt/usb/logs/nathan_server_watchdog.log
+rotate = size
+rotate_max_bytes = 200000
+rotate_backup_count = 3
+
+[notifications]
+email_enabled = true
+notification_mode = edge
+notify_on_recovery = true
+subject_prefix = [System Watchdog]
+email_extra_notes = This system runs Minecraft + Discord bots.
+exit_nonzero_on_internal_error = true
+
+[email]
+smtp_server = smtp.gmail.com
+smtp_port = 587
+smtp_user = youracct@gmail.com
+smtp_password_env = WATCHDOG_SMTP_PASSWORD
+from = youracct@gmail.com
+to = you@gmail.com
+starttls = true
+smtp_timeout_sec = 10
+```
+
+### 2) Run once (manual test)
+
+```bash
+python3 system_watchdog.py --config /path/to/config.ini
+```
+
+Validate config without running checks:
+
+```bash
+python3 system_watchdog.py --config /path/to/config.ini --check-config
 ```
 
 ---
 
-## Runtime Architecture
+## systemd integration (recommended)
 
-```text
-systemd timer (60s)
-        ↓
-obtuse-watchdog.service (oneshot)
-        ↓
-pikvm_obtuse_watchdog.py
-        ↓
-[ ICMP ping ] + [ SSH TCP connect ]
-        ↓
-UP / DOWN decision
-        ↓
-Atomic state write + optional email
-```
+### Templated unit files
 
-* **Exit code is always 0** — watchdog failure must never cascade
-* Alerting is **edge‑triggered**, not continuous
+Use `@` units so one service definition can monitor many systems, each with its own config.
 
----
-
-## State Model
-
-Persistent state is stored as JSON and written atomically:
-
-```json
-{
-  "last_status": "UP",
-  "failure_count": 0,
-  "last_update_utc": "2026-02-08T05:23:14+00:00"
-}
-```
-
-This file is authoritative for:
-
-* Failure threshold detection
-* Recovery detection
-* Alert suppression
-
----
-
-## Alerting Model
-
-Alerts are sent **only on transitions**:
-
-* **DOWN alert**: when consecutive failures reach threshold
-* **RECOVERY alert**: first UP after DOWN
-
-No periodic reminders. No retries. No noise.
-
-Email delivery is **best‑effort** and never affects watchdog outcome.
-
----
-
-## Configuration
-
-All configuration lives at the top of the script in a single block:
-
-```python
-CONFIG = {
-    "OBTUSE_HOST": "192.168.1.189",
-    "SSH_PORT": 22,
-    "PING_TIMEOUT_SEC": 1,
-    "SSH_CONNECT_TIMEOUT_SEC": 2,
-    "MISS_THRESHOLD": 2,
-    "STATE_FILE": "/mnt/usb/scripts/obtuse_state.json",
-    "ENV_FILE": "/mnt/usb/scripts/pikvm_obtuse_watchdog.env",
-    "EMAIL_ENABLED": True,
-}
-```
-
-**No hidden defaults. No magic behavior.**
-
----
-
-## Email Requirements
-
-Email credentials are loaded from an **env file** (not the OS):
-
-```env
-OBTUSE_SMTP_SERVER=smtp.example.com
-OBTUSE_SMTP_PORT=587
-OBTUSE_EMAIL_USERNAME=alerts@example.com
-OBTUSE_EMAIL_PASSWORD=app_password
-OBTUSE_EMAIL_DEFAULT_RECIPIENT=you@example.com
-```
-
-The script supports either:
-
-* `python_email_notify.EmailSender` (preferred package)
-* local `pythonEmailNotify.py` fallback
-
----
-
-## systemd Units
-
-### Service (`obtuse-watchdog.service`)
+#### `system-watchdog@.service`
 
 ```ini
 [Unit]
-Description=PiKVM Watchdog – obtuse reachability
+Description=System Reachability Watchdog (%i)
 After=network-online.target
 Wants=network-online.target
-RequiresMountsFor=/mnt/usb
+
+# Optional: if your targets require Tailscale routing
+After=tailscaled.service
+Wants=tailscaled.service
+
+# Optional: ensure external storage is mounted if you store state/logs there
+# RequiresMountsFor=/mnt/usb
+
+# Recommended: notify if the watchdog itself fails (bad config, crash, state write failure)
+OnFailure=service-failure-notify@%n.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /mnt/usb/scripts/pikvm_obtuse_watchdog.py
+ExecStart=/usr/bin/python3 /opt/system_reachability_watchdog/system_watchdog.py --config /etc/system_watchdog/%i.ini
+
+# Keep watchdog low priority; it must never harm system health
 Nice=10
 IOSchedulingClass=best-effort
-TimeoutStartSec=5
-SuccessExitStatus=0
+TimeoutStartSec=10
 Restart=no
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-### Timer (`obtuse-watchdog.timer`)
+#### `system-watchdog@.timer`
 
 ```ini
 [Unit]
-Description=Run obtuse watchdog every minute
+Description=Run system reachability watchdog (%i) every minute
 
 [Timer]
 OnBootSec=60s
 OnUnitActiveSec=60s
 AccuracySec=1s
 Persistent=false
-Unit=obtuse-watchdog.service
+Unit=system-watchdog@%i.service
 
 [Install]
 WantedBy=timers.target
 ```
 
----
-
-## Installation (New System)
-
-### 1. Copy Files
+### Install units
 
 ```bash
-mkdir -p /mnt/usb/scripts
-cp pikvm_obtuse_watchdog.py /mnt/usb/scripts/
-chmod +x /mnt/usb/scripts/pikvm_obtuse_watchdog.py
+sudo cp systemd/system-watchdog@.service /etc/systemd/system/
+sudo cp systemd/system-watchdog@.timer   /etc/systemd/system/
+
+sudo mkdir -p /etc/system_watchdog
+sudo cp configs/example.ini /etc/system_watchdog/nathan-server.ini
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now system-watchdog@nathan-server.timer
 ```
 
-### 2. Create Env File
+### Verify
 
 ```bash
-nano /mnt/usb/scripts/pikvm_obtuse_watchdog.env
-```
-
-Populate SMTP credentials (see above).
-
-### 3. Install systemd Units
-
-```bash
-cp systemd/obtuse-watchdog.service /etc/systemd/system/
-cp systemd/obtuse-watchdog.timer   /etc/systemd/system/
-```
-
-### 4. Enable Timer
-
-```bash
-systemctl daemon-reload
-systemctl enable --now obtuse-watchdog.timer
-```
-
-### 5. Verify
-
-```bash
-systemctl status obtuse-watchdog.service
-systemctl list-timers | grep obtuse
-cat /mnt/usb/scripts/obtuse_state.json
+systemctl status system-watchdog@nathan-server.service
+systemctl list-timers | grep system-watchdog
+journalctl -u system-watchdog@nathan-server.service -n 50 --no-pager
 ```
 
 ---
 
-## Operational Guarantees
+## Configuration reference
 
-* Safe to run on **read‑only root filesystems**
-* Safe to lose power at any point
-* Safe if email is misconfigured
-* Safe if DNS is slow or broken
-* Safe if SSH banner changes
+The script is driven entirely by INI configuration. These sections are supported:
 
-If the watchdog misbehaves, it fails **quietly and locally**.
+* `[system]` — identity and target
+* `[checks]` — which signals to run and which one is authoritative
+* `[state]` — state file behavior, thresholding, cooldown
+* `[logging]` — stdout/file logging and rotation
+* `[notifications]` — notification policy + extra notes
+* `[email]` — SMTP settings and recipients
+
+### Important behavior: missing state file
+
+Missing state file is **always logged** (if logging is enabled) and is **not** a notification trigger.
+
+`no_state_policy` controls only what the script *assumes* for alert logic when state is missing:
+
+* `unchanged` (recommended for RAM-backed state): suppress notifications on the first run and start counting fresh
+* `up`: assume last state was UP
+* `down`: assume last state was DOWN (can cause recovery alerts if enabled)
 
 ---
 
-## Scope Boundaries (Intentional)
+## Security notes
 
-This project intentionally does **not** attempt to answer:
+* Do **not** store SMTP passwords in the INI if you plan to commit configs.
+* Prefer:
 
-* Is the OS healthy?
-* Are services running?
-* Is an application responding?
+  * `smtp_password_env=ENV_VAR_NAME`
+  * or `smtp_password_file=/path/to/secret`
 
-Those belong in **separate watchdogs** with separate failure domains.
+---
+
+## Operational guidance
+
+* If you see systemd start timeouts, increase `TimeoutStartSec` and/or reduce `tcp_timeout_sec` / `overall_budget_sec`.
+* If ICMP is blocked or requires privileges, set `check_mode=tcp`.
+* For Tailscale-only targets, add `After=tailscaled.service` and `Wants=tailscaled.service`.
 
 ---
 
 ## License
 
-MIT (or project‑level license if defined elsewhere)
+MIT (or project-level license if defined elsewhere).
 
----
-
-## Author / Maintainer
-
-Designed for long‑running, unattended PiKVM deployments where **predictability beats cleverness**.
