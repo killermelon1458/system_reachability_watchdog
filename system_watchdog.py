@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-system_watchdog.py
+system_watchdog_3.py
 
 General-purpose, single-run reachability watchdog driven by an INI config file.
 
@@ -561,14 +561,14 @@ def send_email(cfg: Config, subject: str, body: str, logger: logging.Logger) -> 
 # Decision logic
 # -----------------------------
 
-def should_notify_with_cooldown(cfg: Config, prev: State, now_epoch: int, want_status: str) -> bool:
-    cd = cfg.state.cooldown_sec
-    if cd <= 0:
-        return True
-    last = _iso_to_epoch(prev.last_notify_utc) or 0
-    if (now_epoch - last) < cd and prev.last_notify_status == want_status:
-        return False
-    return True
+# def should_notify_with_cooldown(cfg: Config, prev: State, now_epoch: int, want_status: str) -> bool:
+#     cd = cfg.state.cooldown_sec
+#     if cd <= 0:
+#         return True
+#     last = _iso_to_epoch(prev.last_notify_utc) or 0
+#     if (now_epoch - last) < cd and prev.last_notify_status == want_status:
+#         return False
+#     return True
 
 
 def main() -> int:
@@ -687,32 +687,43 @@ def main() -> int:
         # counting is off
         failure_count = 0 if current_status == STATUS_UP else 1
 
-    # Decide notifications
+    # Decide notifications (pure threshold model)
     send_down = False
     send_recovery = False
     notify_mode = cfg.notify.notification_mode
 
     if cfg.notify.email_enabled and notify_mode != "none" and not suppress_alerts_this_run:
         if cfg.state.use_state_file:
-            # Edge-triggered threshold crossing
-            if notify_mode == "edge":
-                if current_status == STATUS_DOWN:
-                    if (failure_count == cfg.state.miss_threshold) and (prev.failure_count == cfg.state.miss_threshold - 1):
-                        send_down = True
-                else:
-                    if cfg.notify.notify_on_recovery and prev.last_status == STATUS_DOWN:
-                        send_recovery = True
-            else:  # always
-                if current_status == STATUS_DOWN:
+
+            # -----------------------------
+            # DOWN logic (count-based)
+            # -----------------------------
+            if current_status == STATUS_DOWN:
+                if failure_count == cfg.state.miss_threshold:
                     send_down = True
-                elif cfg.notify.notify_on_recovery and prev.last_status == STATUS_DOWN:
-                    send_recovery = True
+
+            # -----------------------------
+            # RECOVERY logic
+            # -----------------------------
+            if (
+                current_status == STATUS_UP
+                and cfg.notify.notify_on_recovery
+                and prev.last_notify_status == STATUS_DOWN
+                and prev.failure_count >= cfg.state.miss_threshold
+            ):
+                send_recovery = True
+
+        else:
+            # No state file => degrade behavior
+            if current_status == STATUS_DOWN and notify_mode in ("edge", "always"):
+                send_down = True
+
 
             # Cooldown suppression (optional)
-            if send_down and not should_notify_with_cooldown(cfg, prev, now_epoch, STATUS_DOWN):
-                send_down = False
-            if send_recovery and not should_notify_with_cooldown(cfg, prev, now_epoch, STATUS_UP):
-                send_recovery = False
+            # if send_down and not should_notify_with_cooldown(cfg, prev, now_epoch, STATUS_DOWN):
+            #     send_down = False
+            # if send_recovery and not should_notify_with_cooldown(cfg, prev, now_epoch, STATUS_UP):
+            #     send_recovery = False
         else:
             # No state file => no real edge detection.
             # Degrade behavior:
